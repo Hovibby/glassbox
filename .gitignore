@@ -1,3 +1,39 @@
+# --- Test snapshots ---
+**/__snapshots__/
+*.snap
+
+# --- Compiled binaries/libraries ---
+/erst
+*.exe
+/simulator/target/
+node_modules/
+dist/
+bin/
+
+# --- OS/System Files ---
+.DS_Store
+.env
+.env.example
+.cursorrules
+Thumbs.db
+*.exe
+*.dll
+*.dylib
+*.so
+
+# --- Logs and Temporary Files ---
+*.log
+*.tmp
+*.bak
+*.swp
+simulator/check_output.txt
+test_results.txt
+test_output.txt
+.!*
+
+# --- Go specific ---
+/vendor/
+coverage.out
 # PR documentation files (local only, not for version control)
 PR-*.md
 PR_*.md
