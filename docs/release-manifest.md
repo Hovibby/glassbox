@@ -221,8 +221,10 @@ Related guides: [Release Provenance](./release-provenance.md),
 3. SHA-256 of that canonical JSON becomes `manifest_hash`.
 4. The PKCS#8 PEM Ed25519 private key stored as the `MANIFEST_SIGNING_KEY`
    repository secret signs the raw `manifest_hash` bytes with `ed25519.Sign`.
-5. The resulting `manifest.json` is verified immediately by
-   `scripts/verify-manifest.sh` before being uploaded as a release artifact.
+5. `scripts/sign-manifest.sh` re-reads the written file and re-verifies it
+   in-process (`generate-release-manifest --verify`). The CI `sign-manifest`
+   job then runs `scripts/verify-manifest.sh` — the offline verifier documented
+   below — before `manifest.json` is uploaded as a release artifact.
 
 The private key is **never written to disk** by any script and is **never
 embedded** in the manifest or repository.
@@ -249,9 +251,10 @@ pointer only — the SBOM's integrity comes from its own `artifacts[]` entry.
 ## Offline verification
 
 No Go installation, no `glassbox` binary, and no CI access are required.
-You only need **bash**, **python3**, and optionally the
-[`cryptography`](https://pypi.org/project/cryptography/) Python package for
-the Ed25519 signature step.
+You only need **bash** and **python3**; the
+[`cryptography`](https://pypi.org/project/cryptography/) Python package is
+additionally required for the Ed25519 signature step. Steps 1–4 run without
+it — see [Prerequisites](#prerequisites).
 
 ### Prerequisites
 
@@ -265,13 +268,54 @@ every mainstream operating system:
 | `python3` | Parse `manifest.json` | Linux, macOS, most CI images |
 | `curl` | Download release files | Linux, macOS, Windows (PowerShell alias) |
 
-Ed25519 signature verification (step 5) requires **one** of the following.
-Both are optional — all hash checks still run when neither is available:
+Step 5 (Ed25519) additionally requires the Python
+[`cryptography`](https://pypi.org/project/cryptography/) package:
 
-| Option | Install command | Notes |
-|--------|----------------|-------|
-| Python `cryptography` package | `pip install cryptography` | Preferred; cross-platform |
-| `openssl` 3.0+ | pre-installed on most Linux; `brew install openssl@3` on macOS | Script falls back to this automatically |
+```bash
+pip install cryptography
+```
+
+`openssl` 3.0+ is **not** invoked by `scripts/verify-manifest.sh`; it is only
+used by the [manual procedure](#manual-ed25519-verification-without-python3-cryptography)
+further down. Without `cryptography` the script still runs steps 1–4, then
+stops at step 5 with exit status `2` — the step-5 `[SKIP]` line and the final
+`Result:` summary are not printed.
+
+`verify-manifest.sh` exits `0` only when every check passes. A non-zero status
+means a check failed (`1`, including a SHA-256 mismatch that stops the run at
+step 3) or that step 5 stopped because `cryptography` is unavailable (`2`).
+
+### Environment check
+
+Run this before the verifier so the environment you verified in can be recorded
+next to the checksum and signature results — see
+[Verification record](#verification-record).
+
+Assumptions: Linux, macOS, or WSL; `bash` 3.2+; no network access, no
+credentials, and no `glassbox` binary required.
+
+```bash
+uname -sm                      # e.g. Linux x86_64
+bash --version | head -1       # e.g. GNU bash, version 5.2.15
+python3 -V 2>/dev/null || echo "python3 MISSING"
+python3 -c 'import cryptography; print(cryptography.__version__)' 2>/dev/null || \
+  echo "cryptography MISSING — run: pip install cryptography"
+command -v sha256sum || command -v shasum || echo "sha256 tool MISSING"
+```
+
+Expected output on a host that can complete verification:
+
+```text
+Linux x86_64
+GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)
+Python 3.12.3
+42.0.5
+/usr/bin/sha256sum
+```
+
+`cryptography MISSING` means step 5 cannot complete: install the package with
+`pip install cryptography`, or use the
+[manual openssl procedure](#manual-ed25519-verification-without-python3-cryptography).
 
 ### Hash verification vs signature verification
 
@@ -288,6 +332,13 @@ not modified afterward. Run both steps for a complete verification.
 
 ### Quick start
 
+Assumptions: Linux, macOS, or WSL with `bash`, `python3`, and `curl`; network
+access to `github.com` (no credentials); `pip install cryptography` must be
+permitted in your environment, otherwise use the
+[manual openssl procedure](#manual-ed25519-verification-without-python3-cryptography).
+The verifier is kept in `tools/` rather than `.` because check 4 fails on any
+file in the artifact directory that the manifest does not list.
+
 ```bash
 # 1. Download the release artifacts for your platform, plus the manifest
 VERSION=v1.2.3
@@ -298,27 +349,31 @@ curl -LO "${BASE}/checksums.sha256"
 curl -LO "${BASE}/version.txt"
 curl -LO "${BASE}/manifest.json"
 
-# 2. Download the verification script (no build tools needed)
-curl -LO "https://raw.githubusercontent.com/dotandev/glassbox/main/scripts/verify-manifest.sh"
+# 2. Download the verification script (no build tools needed) into tools/
+mkdir -p tools
+curl -o tools/verify-manifest.sh \
+  "https://raw.githubusercontent.com/dotandev/glassbox/main/scripts/verify-manifest.sh"
 
 # 3. Install the Ed25519 library (once)
 pip install cryptography
 
 # 4. Run offline verification
-bash verify-manifest.sh manifest.json .
+bash tools/verify-manifest.sh manifest.json .
 ```
 
-Expected output when everything is clean:
+Expected output when every artifact listed in the manifest is present locally
+(the excerpt shows a three-artifact manifest; a real release lists more files —
+see the note below):
 
 ```
 Verifying release manifest: manifest.json
 Artifact directory:         .
 
 1. Validating manifest structure ...
-  [PASS] field present: manifest_hash = 4f3e2a1b...
-  [PASS] field present: signature = 9c8d7e6f...
-  [PASS] field present: public_key = 1a2b3c4d...
-  [PASS] field present: version = v1.2.3
+  [PASS] field present: manifest_hash = 4f3e2a1b9c8d7e6f...
+  [PASS] field present: signature = 9c8d7e6f0a1b2c3d...
+  [PASS] field present: public_key = 1a2b3c4d5e6f7081...
+  [PASS] field present: version = v1.2.3...
   [PASS] schema_version=1
 
 2. Checking artifact presence ...
@@ -342,11 +397,19 @@ Artifact directory:         .
 Result: all manifest verification checks passed.
 ```
 
-When the `cryptography` package (and `openssl`) are not installed, step 5 still
-re-derives and checks `manifest_hash`, but the Ed25519 signature line reads
-`[SKIP]` instead of `[PASS]`. All other checks run unchanged and the script still
-exits 0, so the signature library is only required to confirm authenticity, not
-integrity of the artifact set.
+The manifest lists **every** file that was in `dist/release/` when it was
+signed, including the raw binaries, which are not uploaded to the GitHub
+Release page. A partial download therefore reports the files you skipped as
+`[FAIL] … missing or empty` in checks 2 and 3 — expected for a subset, not a
+corrupted artifact. For a clean end-to-end run, verify a complete
+`dist/release/` directory (see [Integration with CI](#integration-with-ci)).
+
+Without the `cryptography` package, steps 1–4 run unchanged but the run then
+stops at step 5 with exit status `2`: neither the step-5 result lines nor the
+final `Result:` summary are printed. The signature library is therefore
+required for a complete verification — install it with `pip install
+cryptography`, or use the
+[manual openssl procedure](#manual-ed25519-verification-without-python3-cryptography).
 
 ### What each check catches
 
@@ -405,6 +468,22 @@ openssl pkeyutl -verify -pubin \
 # Output: Signature Verified Successfully
 ```
 
+## Verification record
+
+Copy this table into the release PR or review ticket so every reviewer records
+the same three things — environment, checksums, and signature — in the same
+shape. Fill one row per verification run.
+
+| Field | Value |
+|-------|-------|
+| Release version (`manifest.json` → `version`) | `v1.2.3` |
+| `manifest_hash` (first 16 characters) | `<16-hex-chars>` |
+| `public_key` matches the pinned key (see [Pinning a trusted public key](#pinning-a-trusted-public-key)) | yes / no |
+| Checks 1–4 (structure, presence, SHA-256, no unlisted files) | pass / fail |
+| Check 5 (Ed25519 signature) | pass / fail / stopped (`cryptography` missing) |
+| Environment (from [Environment check](#environment-check)) | `<uname>`, `bash <ver>`, `python3 <ver>`, `cryptography <ver>` |
+| Verified by / date | `<handle>` / `<YYYY-MM-DD>` |
+
 ## Key management
 
 ### Generating the signing key
@@ -456,9 +535,15 @@ echo "Public key matches pinned value"
 | `manifest_hash mismatch` | `manifest.json` was edited after signing | Re-download `manifest.json` from the official release page |
 | `Ed25519 signature INVALID` | Manifest or key tampered | Obtain manifest from a trusted source; verify public key fingerprint |
 | `<file> missing or empty` | Artifact not downloaded | Download the missing file from the release page |
-| `SHA-256 mismatch for <file>` | File corrupted in transit or substituted | Re-download the file and re-verify |
+| `[FAIL] <file>: expected <16-hex>... got <16-hex>...` | File corrupted in transit or substituted | Re-download the file and re-verify |
 | `artifact not listed in manifest` | Local file not covered by manifest | Cross-check the release page; do not use uncovered files |
+| Run stops at step 5 with exit status `2`, no `Result:` line | Python `cryptography` package not installed | `pip install cryptography`, or use the [manual openssl procedure](#manual-ed25519-verification-without-python3-cryptography) |
 | `GLASSBOX_MANIFEST_SIGNING_KEY is not set` (CI) | `MANIFEST_SIGNING_KEY` repository secret not configured | Add the key as a repository secret in Settings → Secrets → Actions |
+
+Steps 1, 2, and 4 continue after a failure and still print the final `Result:`
+summary. A SHA-256 mismatch (step 3) or a missing `cryptography` package
+(step 5) stops the run immediately instead, so the remaining steps and the
+`Result:` line are not printed.
 
 ## Integration with CI
 
@@ -466,7 +551,20 @@ The `GLASSBOX_MANIFEST_SIGNING_KEY` environment variable (or `--signing-key`
 flag) is the only credential needed. It is injected from the
 `MANIFEST_SIGNING_KEY` repository secret and is never printed in logs.
 
-To add manifest signing to a custom pipeline:
+Assumptions for everything below: run from the repository root; GNU make and a
+Go toolchain matching `go.mod`; `GLASSBOX_MANIFEST_SIGNING_KEY` set to a
+PKCS#8 PEM Ed25519 private key (file path or literal PEM); no network access
+once module dependencies are cached.
+
+The Makefile wraps both scripts — `manifest-sign` depends on `package`, so it
+cross-compiles and packages first:
+
+```bash
+GLASSBOX_MANIFEST_SIGNING_KEY="$(cat ./release-key.pem)" make manifest-sign
+make manifest-verify
+```
+
+To call the scripts directly from a custom pipeline:
 
 ```bash
 # Build and package first
@@ -479,3 +577,6 @@ bash scripts/sign-manifest.sh dist/release
 # Verify offline
 bash scripts/verify-manifest.sh dist/release/manifest.json dist/release
 ```
+
+For a full local replication of the release workflow, see
+[Local CI Replication](./local-ci-replication.md).
