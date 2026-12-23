@@ -1124,7 +1124,7 @@ All paths are relative to the repository root.
 | `.glassbox/snapshots/` | Saved ledger state snapshots |
 | `.glassbox/traces/` | Exported trace files |
 
-See [docs/ci-artifacts.md](docs/ci-artifacts.md) for the CI artifact layout and [docs/reproducible-builds.md](docs/reproducible-builds.md) for how release binaries in `dist/release/` are made byte-identical across machines.
+See [docs/ci-artifacts.md](docs/ci-artifacts.md) for the CI artifact layout, [docs/reproducible-builds.md](docs/reproducible-builds.md) for how release binaries in `dist/release/` are made byte-identical across machines, and [docs/release-manifest.md](docs/release-manifest.md) for verifying the signed `manifest.json` that ships with every release.
 
 ### Repository Maintenance and Archive Policy
 
